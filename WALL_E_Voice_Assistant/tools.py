@@ -23,28 +23,51 @@ logger = logging.getLogger("WALLE")
 
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-_ESP32_PORT = os.getenv("ESP32_PORT", os.getenv("SERIAL_PORT", "/dev/serial0"))
-_ESP32_BAUD = int(os.getenv("ESP32_BAUD", os.getenv("BAUD_RATE", "9600")))
+_ESP32_PORT = os.getenv("ESP32_PORT", os.getenv("SERIAL_PORT", "/dev/serial0")).strip()
+_ESP32_BAUD = int(os.getenv("ESP32_BAUD", os.getenv("BAUD_RATE", "115200")))
 
 _serial_lock = threading.Lock()
 _esp32_serial = None
+_last_serial_fail_ts = 0.0
+_SERIAL_RETRY_COOLDOWN = 30.0 if (os.name == "nt" and _ESP32_PORT.startswith("/dev/")) else 15.0
 
 
 def _get_serial():
-    global _esp32_serial
+    global _esp32_serial, _last_serial_fail_ts
     if _esp32_serial is not None and _esp32_serial.is_open:
         return _esp32_serial
+
+    now = time.monotonic()
+    if (now - _last_serial_fail_ts) < _SERIAL_RETRY_COOLDOWN:
+        return None
+
+    if os.name == "nt" and _ESP32_PORT.startswith("/dev/"):
+        _last_serial_fail_ts = now
+        logger.info("ESP32 simulation mode active (Windows host, port=%s)", _ESP32_PORT)
+        return None
+
     try:
         import serial
+        if os.name == "posix":
+            candidates = [_ESP32_PORT, "/dev/serial0", "/dev/ttyUSB0", "/dev/ttyACM0"]
+            seen = set()
+            unique_candidates = [c for c in candidates if not (c in seen or seen.add(c))]
+            valid_ports = [p for p in unique_candidates if os.path.exists(p)]
+            target_port = valid_ports[0] if valid_ports else _ESP32_PORT
+        else:
+            target_port = _ESP32_PORT
+
         _esp32_serial = serial.Serial(
-            port=_ESP32_PORT,
+            port=target_port,
             baudrate=_ESP32_BAUD,
-            timeout=0.15,       # Fast 150ms read timeout (never hangs Python)
-            write_timeout=0.2,
+            timeout=0.08,
+            write_timeout=0.15,
         )
+        logger.info("ESP32 Connected on %s @ %d baud", target_port, _ESP32_BAUD)
         return _esp32_serial
     except Exception as e:
-        logger.warning("ESP32 Serial open failed on %s: %s", _ESP32_PORT, e)
+        _last_serial_fail_ts = now
+        logger.warning("ESP32 Offline (%s not found) — running in simulation mode for 15s.", _ESP32_PORT)
         return None
 
 
@@ -107,48 +130,32 @@ def move_wall_e_autonomous(
 ) -> dict:
     """
     Moves WALL-E with AI-decided duration and speed, updates eye emotion,
-    and waits for movement to complete so AI can re-evaluate surroundings.
-    
-    direction: 'FORWARD', 'BACKWARD', 'LEFT', 'RIGHT', or 'STOP'
-    duration_ms: 150 to 3500 ms (based on visual distance estimation)
-    speed: 130 to 255 PWM speed
-    emotion: 'HAPPY', 'SAD', 'ANGRY', 'THINK', 'IDLE'
+    and returns immediately without blocking.
     """
-    direction = (direction or "STOP").upper().strip()
+    direction = (direction or "").upper().strip()
+    if direction not in {"FORWARD", "BACKWARD", "LEFT", "RIGHT", "STOP"}:
+        return {"status": "error", "error": f"Invalid direction {direction}"}
+
     duration_ms = max(150, min(int(duration_ms), 3500))
     speed = max(130, min(int(speed), 255))
 
-    # 1. Set emotional eye state first (non-blocking)
-    if emotion:
-        send_esp32_command(emotion.upper().strip(), wait_ack=False)
+    emo = (emotion or "").upper().strip()
+    if emo in {"HAPPY", "SAD", "ANGRY", "THINK", "IDLE"}:
+        send_esp32_command(emo, wait_ack=False)
 
-    # 2. Send formatted packet DIRECTION:DURATION:SPEED to ESP32
     if direction == "STOP":
-        ack = send_esp32_command("STOP", wait_ack=True)
+        ack = send_esp32_command("STOP", wait_ack=False)
         return {"status": "stopped", "esp32_ack": ack}
 
     packet = f"{direction}:{duration_ms}:{speed}"
-    ack = send_esp32_command(packet, wait_ack=True)
-
-    # 3. Wait for physical movement to finish so camera view stabilizes
-    time.sleep((duration_ms / 1000.0) + 0.15)
+    ack = send_esp32_command(packet, wait_ack=False)
 
     return {
         "status": "moved",
         "executed_packet": packet,
         "esp32_ack": ack,
-        "note": "Movement completed. Check live camera feed to see new position."
+        "note": "Movement command dispatched non-blocking."
     }
-
-
-def _move_robot(direction: str, duration_ms: int = 1000, speed: int = 190, emotion: str = "HAPPY") -> str:
-    res = move_wall_e_autonomous(direction, duration_ms, speed, emotion)
-    return str(res)
-
-
-    result = "WALL-E stopped." if d == "STOP" else f"WALL-E moving {d}."
-    logger.info("🛠️ TOOL RESULT | move_robot | %s", result)
-    return result
 
 
 _http = None
@@ -158,7 +165,8 @@ async def _session():
     global _http
     if _http is None or _http.closed:
         _http = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=5)
+            headers={"User-Agent": "WALLE-Robot/1.0"},
+            timeout=aiohttp.ClientTimeout(total=5.0, connect=2.5)
         )
     return _http
 
@@ -167,22 +175,25 @@ async def _get_weather(city: str = "") -> str:
     try:
         s = await _session()
         lat = lon = None
-        name, country = city or "your location", ""
+        clean_city = (city or "").strip()
+        name, country = clean_city or "your location", ""
 
-        try:
-            async with s.get(
-                "http://ip-api.com/json/?fields=lat,lon,city,country,status"
-            ) as r:
-                g = await r.json(content_type=None)
-                if g.get("status") == "success":
-                    lat, lon = g.get("lat"), g.get("lon")
-                    name = g.get("city") or name
-                    country = g.get("country") or ""
-        except Exception:
-            pass
+        if not clean_city:
+            try:
+                async with s.get(
+                    "http://ip-api.com/json/?fields=lat,lon,city,country,status",
+                    timeout=aiohttp.ClientTimeout(total=2.0)
+                ) as r:
+                    g = await r.json(content_type=None)
+                    if g.get("status") == "success":
+                        lat, lon = g.get("lat"), g.get("lon")
+                        name = g.get("city") or name
+                        country = g.get("country") or ""
+            except Exception:
+                pass
 
+        q = clean_city or ("Bahadurgarh" if lat is None else "")
         if lat is None:
-            q = city or "Delhi"
             async with s.get(
                 "https://geocoding-api.open-meteo.com/v1/search",
                 params={
@@ -266,18 +277,22 @@ async def _search_web(query: str) -> str:
 
 async def _remember_fact(fact: str) -> str:
     try:
-        from conversation_memory import load_memory, save_memory
-        mem = load_memory()
-        if "facts" not in mem or not isinstance(mem["facts"], list):
-            mem["facts"] = []
-        mem["facts"].append({
-            "fact": fact,
-            "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        })
-        save_memory(mem)
-        return f"Memorized: {fact}"
+        from conversation_memory import add_fact
+        return await asyncio.to_thread(add_fact, fact)
     except Exception as e:
         return f"Failed to memorize: {e}"
+
+
+async def close_tools():
+    global _http
+    if _http is not None:
+        try:
+            await _http.close()
+        except Exception:
+            pass
+        _http = None
+    close_uart()
+
 
 TOOL_MAP = {
     "move_robot": move_wall_e_autonomous,
